@@ -2388,6 +2388,251 @@ git commit -m "feat: add end-to-end integration tests for full curiosity loop"
 
 ---
 
+## Phase 5.5: TTT Metacognition Layer 1
+
+### Task 12.5: TTT Adaptive Scoring
+
+**Background:** Test-Time Training (TTT) adds fast weights θ_fast(x) that adapt during inference.
+Instead of fixed scoring weights, the stress formula adapts based on observed dissonance patterns.
+
+Standard: `stress = 0.5·nli + 0.3·(1-cos) + 0.2·jsd`
+TTT:      `stress = w(x)·[nli, 1-cos, jsd]` where `w(x) = softmax(θ_fixed + A·B)`
+
+Reference: "Learning to (Learn at Test Time): RNNs with Expressive Hidden States" (ICML 2024)
+
+**Files:**
+- Create: `src/mra/ttt.py`
+- Create: `tests/test_ttt.py`
+- Modify: `src/mra/scoring.py` (add TTT-aware scoring path)
+- Modify: `src/mra/nodes/prioritizer.py` (feed adaptation signal back)
+
+**Step 1: Write the failing tests**
+
+`tests/test_ttt.py`:
+```python
+import pytest
+import numpy as np
+from src.mra.ttt import TTTScoringLayer
+
+
+@pytest.fixture
+def ttt_layer():
+    return TTTScoringLayer(
+        base_weights=[0.5, 0.3, 0.2],
+        rank=4,
+        inner_lr=0.01,
+    )
+
+
+def test_initial_weights_match_base(ttt_layer):
+    weights = ttt_layer.get_weights()
+    expected = np.array([0.5, 0.3, 0.2])
+    np.testing.assert_allclose(weights, expected, atol=0.05)
+
+
+def test_weights_sum_to_one(ttt_layer):
+    weights = ttt_layer.get_weights()
+    assert abs(weights.sum() - 1.0) < 1e-6
+
+
+def test_adapt_changes_weights(ttt_layer):
+    initial = ttt_layer.get_weights().copy()
+    # Simulate: high NLI scores led to useful inquiries
+    signals = [
+        {"nli_contribution": 0.9, "cosine_contribution": 0.3, "jsd_contribution": 0.1, "utility": 0.8},
+        {"nli_contribution": 0.85, "cosine_contribution": 0.2, "jsd_contribution": 0.15, "utility": 0.7},
+    ]
+    ttt_layer.adapt(signals)
+    adapted = ttt_layer.get_weights()
+    # Weights should have shifted (not identical to initial)
+    assert not np.allclose(initial, adapted, atol=1e-6)
+    # But still sum to 1
+    assert abs(adapted.sum() - 1.0) < 1e-6
+
+
+def test_adapt_increases_useful_channel(ttt_layer):
+    # Signal: NLI channel consistently produces high-utility scores
+    signals = [
+        {"nli_contribution": 0.9, "cosine_contribution": 0.1, "jsd_contribution": 0.1, "utility": 0.9},
+    ] * 10
+    ttt_layer.adapt(signals)
+    adapted = ttt_layer.get_weights()
+    # NLI weight should increase relative to others
+    assert adapted[0] > 0.5  # Was 0.5, should go up
+
+
+def test_reset_returns_to_base(ttt_layer):
+    signals = [
+        {"nli_contribution": 0.9, "cosine_contribution": 0.1, "jsd_contribution": 0.1, "utility": 0.9},
+    ] * 5
+    ttt_layer.adapt(signals)
+    ttt_layer.reset()
+    weights = ttt_layer.get_weights()
+    expected = np.array([0.5, 0.3, 0.2])
+    np.testing.assert_allclose(weights, expected, atol=0.05)
+
+
+def test_dual_form_parallel_computation(ttt_layer):
+    # Verify dual form computes same result as sequential
+    signals = [
+        {"nli_contribution": 0.8, "cosine_contribution": 0.5, "jsd_contribution": 0.3, "utility": 0.7},
+        {"nli_contribution": 0.6, "cosine_contribution": 0.7, "jsd_contribution": 0.4, "utility": 0.5},
+        {"nli_contribution": 0.9, "cosine_contribution": 0.2, "jsd_contribution": 0.6, "utility": 0.8},
+    ]
+    # Adapt all at once (dual form)
+    ttt_layer.adapt(signals)
+    dual_weights = ttt_layer.get_weights().copy()
+
+    # Reset and adapt one at a time (sequential)
+    ttt_layer.reset()
+    for s in signals:
+        ttt_layer.adapt([s])
+    sequential_weights = ttt_layer.get_weights()
+
+    # Dual form should approximate sequential (not exact due to cumsum vs iterative)
+    # but should be in the same ballpark
+    np.testing.assert_allclose(dual_weights, sequential_weights, atol=0.1)
+```
+
+**Step 2: Run tests to verify they fail**
+
+Run: `pytest tests/test_ttt.py -v`
+Expected: FAIL
+
+**Step 3: Write ttt.py**
+
+```python
+import numpy as np
+from scipy.special import softmax
+
+
+class TTTScoringLayer:
+    """Test-Time Training layer for adaptive stress scoring.
+
+    Adapts scoring weights during inference using low-rank fast weights.
+    y = f(x; θ_fixed, θ_fast(x)) where θ_fast updates via dual-form gradients.
+    """
+
+    def __init__(
+        self,
+        base_weights: list[float],
+        rank: int = 4,
+        inner_lr: float = 0.01,
+    ):
+        self.theta_fixed = np.array(base_weights, dtype=np.float64)
+        self.n_weights = len(base_weights)
+        self.rank = rank
+        self.inner_lr = inner_lr
+
+        # Low-rank fast weight matrices
+        self.A = np.zeros((self.n_weights, rank))
+        self.B = np.zeros((rank, self.n_weights))
+
+    def get_weights(self) -> np.ndarray:
+        """Return adapted weights: softmax(θ_fixed + A @ B diagonal)."""
+        theta_fast = np.diag(self.A @ self.B)
+        return softmax(self.theta_fixed + theta_fast)
+
+    def adapt(self, signals: list[dict]) -> None:
+        """Update fast weights using dual-form gradient computation.
+
+        Each signal contains per-channel contributions and a utility score.
+        The gradient pushes weights toward channels that correlated with utility.
+
+        Dual form: W_t = W_0 + lr * Σ_{i<t} grad_i  (via cumsum for parallelism)
+        """
+        if not signals:
+            return
+
+        # Build gradient matrix: each row is a gradient from one observation
+        grads = np.zeros((len(signals), self.n_weights))
+        for i, sig in enumerate(signals):
+            contributions = np.array([
+                sig["nli_contribution"],
+                sig["cosine_contribution"],
+                sig["jsd_contribution"],
+            ])
+            utility = sig["utility"]
+            # Gradient: push weight toward channels proportional to
+            # (channel_contribution * utility)
+            grads[i] = contributions * utility
+
+        # Dual form: cumulative sum of gradients (parallel computation)
+        cumulative_grads = np.cumsum(grads, axis=0)
+        total_grad = cumulative_grads[-1]  # Final accumulated gradient
+
+        # Low-rank update: A += lr * grad.reshape() @ B_pseudo_inv
+        # Simplified: update A's first column with the gradient direction
+        self.A[:, 0] += self.inner_lr * total_grad
+        self.B[0, :] += self.inner_lr * total_grad
+
+    def reset(self) -> None:
+        """Reset fast weights to zero (return to base weights)."""
+        self.A = np.zeros((self.n_weights, self.rank))
+        self.B = np.zeros((self.rank, self.n_weights))
+```
+
+**Step 4: Modify scoring.py to support TTT**
+
+Add to `src/mra/scoring.py`:
+```python
+def compute_stress_score_ttt(
+    nli_contradiction: float,
+    cosine_similarity: float,
+    jsd: float | None,
+    ttt_layer: "TTTScoringLayer",
+) -> tuple[float, bool, dict]:
+    """Compute stress score using TTT-adapted weights."""
+    weights = ttt_layer.get_weights()
+    jsd_value = jsd if jsd is not None else 0.0
+
+    channels = np.array([
+        nli_contradiction,
+        1.0 - cosine_similarity,
+        jsd_value,
+    ])
+
+    raw_score = float(np.dot(weights, channels))
+
+    # Deep tension still uses fixed thresholds
+    is_deep = (
+        nli_contradiction >= 0.7
+        and cosine_similarity >= 0.6
+    )
+    if is_deep:
+        raw_score *= 1.5
+
+    return min(raw_score, 1.0), is_deep, {
+        "nli_contribution": nli_contradiction * weights[0],
+        "cosine_contribution": (1.0 - cosine_similarity) * weights[1],
+        "jsd_contribution": jsd_value * weights[2],
+    }
+```
+
+**Step 5: Run tests to verify they pass**
+
+Run: `pytest tests/test_ttt.py -v`
+Expected: All PASS
+
+**Step 6: Commit**
+
+```bash
+git add src/mra/ttt.py tests/test_ttt.py src/mra/scoring.py
+git commit -m "feat: add TTT metacognition layer for adaptive stress scoring"
+```
+
+---
+
+## Phase 8: TTT Layers 2 & 3 (Future)
+
+### Task 18: TTT Lens Calibration (Layer 2)
+Adapt lens temperatures and prompt emphasis based on which configurations produce useful dissonance per concept domain. Modifies `src/mra/nodes/interrogator.py`.
+
+### Task 19: TTT-Mistral Integration (Layer 3)
+Inject TTT layers between Mistral 7B transformer blocks for test-time metacognitive adaptation. Custom inference pipeline alongside vLLM. References: ttt-lm-pytorch.
+
+---
+
 ## Summary
 
 | Phase | Tasks | What It Builds |
@@ -2397,10 +2642,12 @@ git commit -m "feat: add end-to-end integration tests for full curiosity loop"
 | 3: Knowledge Manifold | 7-8 | NetworkX graph, FAISS vectors |
 | 4: Pipeline Nodes | 9-11 | Interrogator, Dissonance, Prioritizer |
 | 5: Orchestration | 12 | LangGraph StateGraph |
+| 5.5: TTT Layer 1 | 12.5 | Adaptive scoring via test-time training |
 | 6: Dashboard | 13-16 | Streamlit + Plotly + Matplotlib export |
 | 7: Integration | 17 | End-to-end tests |
+| 8: TTT Layers 2-3 | 18-19 | Lens calibration + TTT-Mistral (future) |
 
-**Total:** 17 tasks, ~17 commits, full TDD coverage for logic modules.
+**Total:** 19 tasks, full TDD coverage. TTT Layer 1 included in base build.
 
 **Run the dashboard:** `streamlit run app/dashboard.py`
 
