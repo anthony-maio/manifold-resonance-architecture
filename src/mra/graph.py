@@ -21,6 +21,7 @@ def build_graph(
     kg: KnowledgeGraph,
     llm_factory: Callable,
     inquiry_llm,
+    jsd_llm=None,
     max_cycles: int = 5,
 ):
     graph = StateGraph(MRAState)
@@ -29,8 +30,8 @@ def build_graph(
     async def _interrogate(state):
         return await interrogator_node(state, llm_factory=llm_factory)
 
-    def _dissonance(state):
-        return dissonance_node(state, nli=nli, embedder=embedder)
+    async def _dissonance(state):
+        return await dissonance_node(state, nli=nli, embedder=embedder, jsd_llm=jsd_llm)
 
     async def _prioritize(state):
         return await prioritizer_node(state, kg=kg, llm=inquiry_llm)

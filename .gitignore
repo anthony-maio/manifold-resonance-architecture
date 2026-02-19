@@ -9,3 +9,11 @@ build/
 .env
 .venv/
 venv/
+
+# Outputs (keep dirs via .gitkeep, ignore generated files)
+outputs/figures/*.png
+outputs/figures/*.pdf
+outputs/manifolds/*.pkl
+outputs/manifolds/*.faiss
+outputs/manifolds/vectors/
+nul

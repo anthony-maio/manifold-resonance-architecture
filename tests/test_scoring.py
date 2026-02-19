@@ -1,5 +1,6 @@
-from src.mra.scoring import compute_stress_score, aggregate_stress
+from src.mra.scoring import compute_stress_score, compute_stress_score_ttt, aggregate_stress
 from src.mra.config import MRAConfig
+from src.mra.ttt import TTTScoringLayer
 
 
 def test_compute_stress_basic():
@@ -52,3 +53,43 @@ def test_aggregate_stress(sample_dissonance_pairs):
 
 def test_aggregate_stress_empty():
     assert aggregate_stress([]) == 0.0
+
+
+def test_compute_stress_score_ttt_basic():
+    ttt = TTTScoringLayer(base_weights=[0.5, 0.3, 0.2])
+    score, is_deep, contributions = compute_stress_score_ttt(
+        nli_contradiction=0.8,
+        cosine_similarity=0.3,
+        jsd=0.5,
+        ttt_layer=ttt,
+    )
+    # With unadapted TTT, weights should be ~[0.5, 0.3, 0.2]
+    # So result should be close to standard scoring
+    assert abs(score - 0.71) < 0.02
+    assert is_deep is False
+    assert "nli_contribution" in contributions
+
+
+def test_compute_stress_score_ttt_returns_contributions():
+    ttt = TTTScoringLayer(base_weights=[0.5, 0.3, 0.2])
+    _, _, contributions = compute_stress_score_ttt(
+        nli_contradiction=0.8,
+        cosine_similarity=0.4,
+        jsd=0.3,
+        ttt_layer=ttt,
+    )
+    assert contributions["nli_contribution"] > 0
+    assert contributions["cosine_contribution"] > 0
+    assert contributions["jsd_contribution"] > 0
+
+
+def test_compute_stress_score_ttt_deep_tension():
+    ttt = TTTScoringLayer(base_weights=[0.5, 0.3, 0.2])
+    score, is_deep, _ = compute_stress_score_ttt(
+        nli_contradiction=0.85,
+        cosine_similarity=0.75,
+        jsd=0.5,
+        ttt_layer=ttt,
+    )
+    assert is_deep is True
+    assert score > 0.6

@@ -1,4 +1,5 @@
 import json
+import re
 from typing import Any, Callable
 from langchain_core.messages import SystemMessage, HumanMessage
 
@@ -62,9 +63,42 @@ Respond with ONLY a JSON object (no markdown, no extra text):
 }}"""
 
 
+def _parse_perspective(text: str) -> dict:
+    """Parse JSON from model output, handling markdown fences and extra text."""
+    # Try direct parse first
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+
+    # Strip markdown code fences
+    fenced = re.search(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL)
+    if fenced:
+        try:
+            return json.loads(fenced.group(1))
+        except json.JSONDecodeError:
+            pass
+
+    # Find first { ... } block
+    brace = re.search(r"\{.*\}", text, re.DOTALL)
+    if brace:
+        try:
+            return json.loads(brace.group(0))
+        except json.JSONDecodeError:
+            pass
+
+    # Last resort: construct from raw text
+    return {
+        "claim": text[:200].strip(),
+        "reasoning": text.strip(),
+        "confidence": 0.5,
+    }
+
+
 async def interrogate(
     concept: str,
     llm_factory: Callable,
+    max_retries: int = 2,
 ) -> list[dict]:
     perspectives = []
     for lens in LENSES:
@@ -73,13 +107,18 @@ async def interrogate(
             SystemMessage(content=lens["system"]),
             HumanMessage(content=PERSPECTIVE_PROMPT.format(concept=concept)),
         ]
-        response = await llm.ainvoke(messages)
-        parsed = json.loads(response.content)
+        parsed = None
+        for attempt in range(max_retries + 1):
+            response = await llm.ainvoke(messages)
+            parsed = _parse_perspective(response.content)
+            if "claim" in parsed and "reasoning" in parsed:
+                break
+
         perspectives.append({
             "lens": lens["name"],
-            "claim": parsed["claim"],
-            "reasoning": parsed["reasoning"],
-            "confidence": parsed["confidence"],
+            "claim": parsed.get("claim", ""),
+            "reasoning": parsed.get("reasoning", ""),
+            "confidence": float(parsed.get("confidence", 0.5)),
         })
     return perspectives
 

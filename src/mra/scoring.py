@@ -1,4 +1,5 @@
 from __future__ import annotations
+import numpy as np
 from src.mra.config import MRAConfig
 
 
@@ -28,6 +29,45 @@ def compute_stress_score(
 
     final_score = raw_score * config.deep_tension_multiplier if is_deep_tension else raw_score
     return min(final_score, 1.0), is_deep_tension
+
+
+def compute_stress_score_ttt(
+    nli_contradiction: float,
+    cosine_similarity: float,
+    jsd: float | None,
+    ttt_layer,
+    config: MRAConfig | None = None,
+) -> tuple[float, bool, dict]:
+    """Compute stress score using TTT-adapted weights.
+
+    Returns (score, is_deep_tension, channel_contributions).
+    """
+    if config is None:
+        config = MRAConfig()
+
+    weights = ttt_layer.get_weights()
+    jsd_value = jsd if jsd is not None else 0.0
+
+    channels = np.array([
+        nli_contradiction,
+        1.0 - cosine_similarity,
+        jsd_value,
+    ])
+
+    raw_score = float(np.dot(weights, channels))
+
+    is_deep_tension = (
+        nli_contradiction >= config.deep_tension_contradiction_threshold
+        and cosine_similarity >= config.deep_tension_similarity_threshold
+    )
+    if is_deep_tension:
+        raw_score *= config.deep_tension_multiplier
+
+    return min(raw_score, 1.0), is_deep_tension, {
+        "nli_contribution": float(nli_contradiction * weights[0]),
+        "cosine_contribution": float((1.0 - cosine_similarity) * weights[1]),
+        "jsd_contribution": float(jsd_value * weights[2]),
+    }
 
 
 def aggregate_stress(

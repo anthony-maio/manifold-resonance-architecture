@@ -37,21 +37,21 @@ def mock_embedder():
     return embedder
 
 
-def test_calculate_dissonance(sample_perspectives, mock_nli, mock_embedder):
-    pairs = calculate_dissonance(sample_perspectives, mock_nli, mock_embedder)
+async def test_calculate_dissonance(sample_perspectives, mock_nli, mock_embedder):
+    pairs = await calculate_dissonance(sample_perspectives, mock_nli, mock_embedder)
     assert len(pairs) == 10
     assert all("nli_contradiction" in p for p in pairs)
     assert all("cosine_similarity" in p for p in pairs)
     assert all("lens_a" in p and "lens_b" in p for p in pairs)
 
 
-def test_dissonance_node(sample_perspectives, mock_nli, mock_embedder):
+async def test_dissonance_node(sample_perspectives, mock_nli, mock_embedder):
     state = {
         "perspectives": sample_perspectives,
         "dissonance_pairs": [],
         "stress_score": 0.0,
         "history": [],
     }
-    result = dissonance_node(state, nli=mock_nli, embedder=mock_embedder)
+    result = await dissonance_node(state, nli=mock_nli, embedder=mock_embedder)
     assert len(result["dissonance_pairs"]) == 10
     assert result["stress_score"] > 0

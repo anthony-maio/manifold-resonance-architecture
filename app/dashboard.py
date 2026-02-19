@@ -1,6 +1,7 @@
 import streamlit as st
 import asyncio
 from pathlib import Path
+from openai import APIConnectionError
 from src.mra.config import MRAConfig
 from src.mra.graph import build_graph
 from src.mra.models.vllm_client import create_llm
@@ -91,6 +92,7 @@ if run_button:
         return create_llm(config, temperature=temperature)
 
     inquiry_llm = create_llm(config, temperature=0.5)
+    jsd_llm = create_llm(config, temperature=0.0, logprobs=True, top_logprobs=20)
 
     compiled = build_graph(
         nli=nli,
@@ -98,6 +100,7 @@ if run_button:
         kg=kg,
         llm_factory=llm_factory,
         inquiry_llm=inquiry_llm,
+        jsd_llm=jsd_llm,
         max_cycles=max_cycles,
     )
 
@@ -112,25 +115,36 @@ if run_button:
         "history": [],
     }
 
-    with st.spinner("Exploring..."):
-        result = asyncio.run(
-            compiled.ainvoke(
-                initial_state,
-                config={"configurable": {"thread_id": "main"}},
+    try:
+        with st.spinner("Exploring..."):
+            result = asyncio.run(
+                compiled.ainvoke(
+                    initial_state,
+                    config={"configurable": {"thread_id": "main"}},
+                )
             )
+
+        st.session_state.history = result.get("history", [])
+        st.session_state.dissonance_pairs = result.get("dissonance_pairs", [])
+        st.session_state.current_concept = result.get("current_concept", "")
+
+        # Persist manifold
+        config.manifold_dir.mkdir(parents=True, exist_ok=True)
+        kg.save(config.manifold_dir / "latest.pkl")
+        vs.save(config.manifold_dir / "vectors")
+
+        st.session_state.running = False
+        st.rerun()
+    except (APIConnectionError, ConnectionError) as e:
+        st.session_state.running = False
+        st.error(
+            f"Cannot connect to vLLM at **{config.vllm_base_url}**\n\n"
+            "Start vLLM first:\n"
+            "```bash\n"
+            "vllm serve mistralai/Mistral-7B-Instruct-v0.3 --port 8000\n"
+            "```\n\n"
+            "Or set `MRA_VLLM_BASE_URL` in `.env` to point at a remote server."
         )
-
-    st.session_state.history = result.get("history", [])
-    st.session_state.dissonance_pairs = result.get("dissonance_pairs", [])
-    st.session_state.current_concept = result.get("current_concept", "")
-
-    # Persist manifold
-    config.manifold_dir.mkdir(parents=True, exist_ok=True)
-    kg.save(config.manifold_dir / "latest.pkl")
-    vs.save(config.manifold_dir / "vectors")
-
-    st.session_state.running = False
-    st.rerun()
 
 if pause_button:
     st.session_state.running = False
